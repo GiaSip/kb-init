@@ -1,0 +1,76 @@
+# Review package: 492011e..HEAD
+
+## Commits
+b9a92f6 fix: [[#小节]] 同文件锚点空文件名守卫
+
+## Files changed
+ src/kb_init/emit.py |  4 +++-
+ tests/test_emit.py  | 21 +++++++++++++++++++++
+ 2 files changed, 24 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/src/kb_init/emit.py b/src/kb_init/emit.py
+index cae3260..4c837e4 100644
+--- a/src/kb_init/emit.py
++++ b/src/kb_init/emit.py
+@@ -22,21 +22,23 @@ def _slugify(title: str, fallback: str) -> str:
+     cleaned = _UNSAFE.sub("", title).strip().replace(" ", "-")
+     return cleaned[:60] if cleaned else fallback
+ 
+ 
+ def _convert_links(body: str) -> str:
+     def repl(match: re.Match) -> str:
+         target_full = match.group(1).strip()
+         label = (match.group(2) or target_full).strip()
+         if "#" in target_full:
+             target_file, anchor = target_full.split("#", 1)
+-            return f"[{label}]({target_file}.md#{anchor})"
++            if target_file:
++                return f"[{label}]({target_file}.md#{anchor})"
++            return f"[{label}](#{anchor})"  # [[#小节]] 同文件锚点
+         return f"[{label}]({target_full}.md)"
+ 
+     # 分段处理：_CODE_FENCE.split 奇数索引为代码块，偶数索引为普通文本
+     parts = _CODE_FENCE.split(body)
+     result = []
+     for i, part in enumerate(parts):
+         if i % 2 == 0:
+             result.append(_WIKILINK.sub(repl, part))
+         else:
+             result.append(part)
+diff --git a/tests/test_emit.py b/tests/test_emit.py
+index a89dfac..9ffd6ff 100644
+--- a/tests/test_emit.py
++++ b/tests/test_emit.py
+@@ -118,10 +118,31 @@ def test_wikilinks_in_fenced_code_block_are_not_converted(tmp_path):
+     assert "[[也转换]]" not in written    # 代码块后的普通文本也被转换
+ 
+ 
+ def test_wikilinks_in_inline_code_are_not_converted(tmp_path):
+     doc = _doc("a", "标题")
+     doc.body = "普通 [[链接]] 和 `代码里的 [[不转换]]` 后续"
+     emit([doc], tmp_path)
+     written = (tmp_path / doc.out_relpath).read_text(encoding="utf-8")
+     assert "[[链接]]" not in written
+     assert "[[不转换]]" in written
++
++
++def test_same_file_anchor_wikilink_converts_correctly(tmp_path):
++    """[[#小节]] → [#小节](#小节)（同文件锚点，标准 Markdown 合法）"""
++    doc = _doc("a", "标题")
++    doc.body = "见 [[#小节]] 的说明"
++    emit([doc], tmp_path)
++    written = (tmp_path / doc.out_relpath).read_text(encoding="utf-8")
++    assert "[[#小节]]" not in written
++    assert "[#小节](#小节)" in written
++    assert ".md#" not in written  # 不能产生空文件名 .md#小节
++
++
++def test_same_file_anchor_with_alias_converts_correctly(tmp_path):
++    """[[#小节|显示]] → [显示](#小节)"""
++    doc = _doc("a", "标题")
++    doc.body = "见 [[#小节|显示]] 的说明"
++    emit([doc], tmp_path)
++    written = (tmp_path / doc.out_relpath).read_text(encoding="utf-8")
++    assert "[[#小节|显示]]" not in written
++    assert "[显示](#小节)" in written

@@ -1,0 +1,411 @@
+# Review package: 7ad82a842c49458556bdd02116c7b279af6747cd..HEAD
+
+## Commits
+cf0cfa9 docs: task 5/6 实施报告
+97b2cb4 feat: 清洗标记，保留 dropped 记录与 reason
+e8c2f65 feat: 新鲜度降级链，禁用不可信的 mtime
+
+## Files changed
+ .../sdd/2026-08-13-core-pipeline/task-5-report.md  |  43 +++++++++
+ .../sdd/2026-08-13-core-pipeline/task-6-report.md  |  38 ++++++++
+ src/kb_init/clean.py                               |  45 +++++++++
+ src/kb_init/dates.py                               |  70 ++++++++++++++
+ tests/test_clean.py                                |  57 +++++++++++
+ tests/test_dates.py                                | 105 +++++++++++++++++++++
+ 6 files changed, 358 insertions(+)
+
+## Diff
+diff --git a/.superpowers/sdd/2026-08-13-core-pipeline/task-5-report.md b/.superpowers/sdd/2026-08-13-core-pipeline/task-5-report.md
+new file mode 100644
+index 0000000..b67b8ef
+--- /dev/null
++++ b/.superpowers/sdd/2026-08-13-core-pipeline/task-5-report.md
+@@ -0,0 +1,43 @@
++### Task 5 Report — 新鲜度降级链
++
++**做了什么**
++
++创建 `src/kb_init/dates.py` 和 `tests/test_dates.py`，实现五级降级链：
++frontmatter（`created` 优先于 `date`）→ body 正则 → filename → git log --diff-filter=A → unknown。
++整个模块无任何 `st_mtime` 读取。
++
++**测试命令与输出**
++
++Step 2（确认失败）：
++```
++$ uv run pytest tests/test_dates.py -v
++ERROR: ModuleNotFoundError: No module named 'kb_init.dates'
++```
++
++Step 4（确认通过）：
++```
++$ uv run pytest tests/test_dates.py -v
++7 passed in 0.08s
++```
++
++**守卫测试真能红吗（验证结果）**
++
++在实现末尾故意加 `_ = path.stat().st_mtime`，重跑单测：
++```
++FAILED tests/test_dates.py::test_never_reads_mtime
++AssertionError: 实现读取了不可信的 st_mtime
++```
++确认能红。删除探针行后恢复 7 passed。
++
++**发现的问题**
++
++- `test_level4_git_first_commit` 依赖 `GIT_COMMITTER_DATE` 环境变量和 `--date` flag。
++  原始 env dict 仅包含 `PATH=/usr/bin:/bin`，在 macOS 上 `/usr/bin/git` 存在，测试通过。
++  若 git 安装在非标路径则需调整 PATH——当前环境无此问题。
++
++**自查发现**
++
++- `date_source` 两个字面量边界清晰：`parse_file` 产出 `"unresolved"`（未经降级链），
++  `Document` 默认值 `"unknown"`（降级链跑完无结果）。本模块 `resolve_date` 是纯函数，
++  不依赖 `date_source` 字段，无门控逻辑，故两个字面量不会混用。
++- `_normalize` 做了范围校验（year 1900-2100 / month 1-12 / day 1-31），防止正则误匹配版本号等。
+diff --git a/.superpowers/sdd/2026-08-13-core-pipeline/task-6-report.md b/.superpowers/sdd/2026-08-13-core-pipeline/task-6-report.md
+new file mode 100644
+index 0000000..5389741
+--- /dev/null
++++ b/.superpowers/sdd/2026-08-13-core-pipeline/task-6-report.md
+@@ -0,0 +1,38 @@
++### Task 6 Report — 清洗标记
++
++**做了什么**
++
++创建 `src/kb_init/clean.py` 和 `tests/test_clean.py`，实现：
++- `CleanConfig(frozen=True)`：`min_body_chars=200`
++- `mark(docs, config)` — 原地写 `status`/`drop_reason`，返回原列表（长度不变）
++- `summarize(docs)` — 计数四键 dict
++
++标记顺序：先判 stub（body.strip() 长度 < 阈值），再判 duplicate（content_hash 重复取首次 doc_id）。
++
++**测试命令与输出**
++
++Step 2（确认失败）：
++```
++$ uv run pytest tests/test_clean.py -v
++ERROR: ModuleNotFoundError: No module named 'kb_init.clean'
++```
++
++Step 4（确认通过）：
++```
++$ uv run pytest tests/test_clean.py -v
++6 passed in 0.01s
++```
++
++**发现的问题**
++
++- `Document` 默认 `status="kept"`，`mark()` 会覆盖任何已有状态——对首次调用正确，
++  对幂等重跑需注意：第二次调用时 `seen` dict 从空重建，所有文档重新判断，
++  不会因上次结果残留而误判。
++- `drop_reason` 在 stub 分支设为 `"stub"` 而非 `None`，`summarize` 用 `drop_reason=="stub"` 
++  区分两种 dropped，逻辑一致。
++
++**自查发现**
++
++- 核心不变量 `len(mark(inputs)) == len(inputs)` 已有专项测试（`test_list_length_never_shrinks`）覆盖。
++- `summarize` 中 dropped_duplicate 的判断用 `startswith("duplicate:")` 而非 `== "duplicate"`，
++  与 `mark()` 写入格式 `"duplicate:{first}"` 完全对应。
+diff --git a/src/kb_init/clean.py b/src/kb_init/clean.py
+new file mode 100644
+index 0000000..21efc9f
+--- /dev/null
++++ b/src/kb_init/clean.py
+@@ -0,0 +1,45 @@
++"""清洗判定。只标记，绝不删除记录。
++
++"620 → 242" 这样的留存数字是产品最有说服力的证明；真删记录就再也算不出来了，
++证据追踪也会断。
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++from kb_init.model import Document
++
++
++@dataclass(frozen=True)
++class CleanConfig:
++    min_body_chars: int = 200
++
++
++def mark(docs: list[Document], config: CleanConfig = CleanConfig()) -> list[Document]:
++    seen: dict[str, str] = {}
++    for doc in docs:
++        if len(doc.body.strip()) < config.min_body_chars:
++            doc.status = "dropped"
++            doc.drop_reason = "stub"
++            continue
++        first = seen.get(doc.content_hash)
++        if first is not None:
++            doc.status = "dropped"
++            doc.drop_reason = f"duplicate:{first}"
++            continue
++        seen[doc.content_hash] = doc.doc_id
++        doc.status = "kept"
++        doc.drop_reason = None
++    return docs
++
++
++def summarize(docs: list[Document]) -> dict[str, int]:
++    counts = {"total": len(docs), "kept": 0, "dropped_stub": 0, "dropped_duplicate": 0}
++    for doc in docs:
++        if doc.status == "kept":
++            counts["kept"] += 1
++        elif doc.drop_reason == "stub":
++            counts["dropped_stub"] += 1
++        elif doc.drop_reason and doc.drop_reason.startswith("duplicate:"):
++            counts["dropped_duplicate"] += 1
++    return counts
+diff --git a/src/kb_init/dates.py b/src/kb_init/dates.py
+new file mode 100644
+index 0000000..cadb16a
+--- /dev/null
++++ b/src/kb_init/dates.py
+@@ -0,0 +1,70 @@
++"""新鲜度降级链。
++
++⚠️ 绝不使用 st_mtime。实测：已维护 vault 的"陈旧率 >180 天"算出 0%，
++因为 Obsidian sync / git / 批量操作都会刷新 mtime。所有人第一反应会用的
++新鲜度代理是坏的——宁可返回 unknown 也不猜。
++"""
++from __future__ import annotations
++
++import re
++import subprocess
++from pathlib import Path
++
++from kb_init.model import Document
++
++_DATE_PATTERN = re.compile(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})")
++
++
++def _normalize(y: str, m: str, d: str) -> str | None:
++    try:
++        year, month, day = int(y), int(m), int(d)
++    except ValueError:
++        return None
++    if not (1900 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31):
++        return None
++    return f"{year:04d}-{month:02d}-{day:02d}"
++
++
++def _from_text(text: str) -> str | None:
++    match = _DATE_PATTERN.search(text)
++    if not match:
++        return None
++    return _normalize(*match.groups())
++
++
++def _from_git(path: Path) -> str | None:
++    try:
++        result = subprocess.run(
++            ["git", "log", "--follow", "--diff-filter=A",
++             "--format=%ad", "--date=short", "--", path.name],
++            cwd=path.parent, capture_output=True, text=True, timeout=10,
++        )
++    except (OSError, subprocess.SubprocessError):
++        return None
++    if result.returncode != 0:
++        return None
++    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
++    return lines[-1] if lines else None
++
++
++def resolve_date(doc: Document, path: Path) -> tuple[str | None, str]:
++    for key in ("created", "date"):
++        value = doc.frontmatter.get(key)
++        if value is not None:
++            resolved = _from_text(str(value))
++            if resolved:
++                return resolved, "frontmatter"
++
++    resolved = _from_text(doc.body)
++    if resolved:
++        return resolved, "body"
++
++    resolved = _from_text(Path(doc.source_relpath).name)
++    if resolved:
++        return resolved, "filename"
++
++    resolved = _from_git(Path(path))
++    if resolved:
++        return resolved, "git"
++
++    return None, "unknown"
+diff --git a/tests/test_clean.py b/tests/test_clean.py
+new file mode 100644
+index 0000000..c36f45b
+--- /dev/null
++++ b/tests/test_clean.py
+@@ -0,0 +1,57 @@
++from kb_init.clean import CleanConfig, mark, summarize
++from kb_init.model import Document
++
++
++def _doc(doc_id: str, body: str, content_hash: str = None) -> Document:
++    return Document(
++        doc_id=doc_id,
++        source_relpath=f"{doc_id}.md",
++        content_hash=content_hash or doc_id.ljust(16, "0"),
++        title="t",
++        body=body,
++        frontmatter={},
++    )
++
++
++def test_short_body_marked_as_stub():
++    docs = mark([_doc("a", "太短")])
++    assert docs[0].status == "dropped"
++    assert docs[0].drop_reason == "stub"
++
++
++def test_long_body_is_kept():
++    docs = mark([_doc("a", "x" * 500)])
++    assert docs[0].status == "kept"
++    assert docs[0].drop_reason is None
++
++
++def test_duplicate_marked_with_first_doc_id():
++    docs = mark([
++        _doc("aaa", "x" * 500, content_hash="H" * 16),
++        _doc("bbb", "x" * 500, content_hash="H" * 16),
++    ])
++    assert docs[0].status == "kept"
++    assert docs[1].status == "dropped"
++    assert docs[1].drop_reason == "duplicate:aaa"
++
++
++def test_list_length_never_shrinks():
++    """核心不变量：清洗是标记不是删除。"""
++    inputs = [_doc(str(i), "短") for i in range(10)]
++    assert len(mark(inputs)) == 10
++
++
++def test_summarize_counts_by_reason():
++    docs = mark([
++        _doc("a", "x" * 500, content_hash="H" * 16),
++        _doc("b", "x" * 500, content_hash="H" * 16),
++        _doc("c", "短"),
++    ])
++    assert summarize(docs) == {
++        "total": 3, "kept": 1, "dropped_stub": 1, "dropped_duplicate": 1,
++    }
++
++
++def test_threshold_is_configurable():
++    docs = mark([_doc("a", "x" * 100)], CleanConfig(min_body_chars=50))
++    assert docs[0].status == "kept"
+diff --git a/tests/test_dates.py b/tests/test_dates.py
+new file mode 100644
+index 0000000..4a456f1
+--- /dev/null
++++ b/tests/test_dates.py
+@@ -0,0 +1,105 @@
++import subprocess
++from pathlib import Path
++
++from kb_init.dates import resolve_date
++from kb_init.model import Document
++
++
++def _doc(**kwargs) -> Document:
++    base = dict(
++        doc_id="0" * 16,
++        source_relpath="a.md",
++        content_hash="1" * 16,
++        title="A",
++        body="",
++        frontmatter={},
++    )
++    base.update(kwargs)
++    return Document(**base)
++
++
++def test_level1_frontmatter_created_wins(tmp_path):
++    f = tmp_path / "a.md"
++    f.write_text("x")
++    doc = _doc(frontmatter={"created": "2023-05-01", "date": "2024-01-01"},
++               body="写于 2022-03-03")
++    assert resolve_date(doc, f) == ("2023-05-01", "frontmatter")
++
++
++def test_level1_accepts_date_key_too(tmp_path):
++    f = tmp_path / "a.md"
++    f.write_text("x")
++    doc = _doc(frontmatter={"date": "2024-01-02"})
++    assert resolve_date(doc, f) == ("2024-01-02", "frontmatter")
++
++
++def test_level2_body_date(tmp_path):
++    f = tmp_path / "a.md"
++    f.write_text("x")
++    doc = _doc(body="随手记于 2022/03/03 的想法")
++    assert resolve_date(doc, f) == ("2022-03-03", "body")
++
++
++def test_level3_filename_date(tmp_path):
++    f = tmp_path / "2021-07-09-会议.md"
++    f.write_text("x")
++    doc = _doc(source_relpath="2021-07-09-会议.md", body="无日期")
++    assert resolve_date(doc, f) == ("2021-07-09", "filename")
++
++
++def test_level4_git_first_commit(tmp_path):
++    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
++    subprocess.run(["git", "config", "user.email", "t@t"], cwd=tmp_path, check=True)
++    subprocess.run(["git", "config", "user.name", "t"], cwd=tmp_path, check=True)
++    f = tmp_path / "a.md"
++    f.write_text("x")
++    subprocess.run(["git", "add", "a.md"], cwd=tmp_path, check=True)
++    subprocess.run(
++        ["git", "commit", "-q", "-m", "x", "--date", "2020-02-02T00:00:00"],
++        cwd=tmp_path, check=True,
++        env={"GIT_COMMITTER_DATE": "2020-02-02T00:00:00", "PATH": "/usr/bin:/bin"},
++    )
++    doc = _doc(body="无日期")
++    assert resolve_date(doc, f) == ("2020-02-02", "git")
++
++
++def test_level5_unknown_when_nothing_available(tmp_path):
++    f = tmp_path / "a.md"
++    f.write_text("x")
++    doc = _doc(body="完全没有日期")
++    assert resolve_date(doc, f) == (None, "unknown")
++
++
++def test_never_reads_mtime(tmp_path, monkeypatch):
++    """守卫测试：任何分支都不得读取 mtime。
++
++    把 st_mtime 变成会爆炸的属性——只要实现里有任何一处回退到 mtime，
++    这个测试就会红。仅断言"返回 unknown"是不够的：那种写法在实现
++    偷偷用了 mtime 时依然会通过。
++    """
++    import os
++
++    f = tmp_path / "a.md"
++    f.write_text("x")
++
++    real_stat = os.stat_result
++
++    class ExplodingStat:
++        def __init__(self, wrapped):
++            self._wrapped = wrapped
++
++        def __getattr__(self, name):
++            if name in ("st_mtime", "st_mtime_ns", "st_ctime", "st_ctime_ns"):
++                raise AssertionError(f"实现读取了不可信的 {name}")
++            return getattr(self._wrapped, name)
++
++    original = Path.stat
++
++    def guarded(self, *args, **kwargs):
++        return ExplodingStat(original(self, *args, **kwargs))
++
++    monkeypatch.setattr(Path, "stat", guarded)
++
++    doc = _doc(body="没有日期")
++    result, source = resolve_date(doc, f)
++    assert result is None and source == "unknown"

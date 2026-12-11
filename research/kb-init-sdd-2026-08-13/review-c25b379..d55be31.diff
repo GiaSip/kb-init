@@ -1,0 +1,294 @@
+# Review package: c25b379c63a9f4e3b641ec2e02026150857e5296..HEAD
+
+## Commits
+d55be31 feat: manifest 与 corpus_hash，为跨 run 校验打底
+df37295 feat: 落盘与路径冻结，默认标准 md 链接
+
+## Files changed
+ src/kb_init/emit.py     | 67 +++++++++++++++++++++++++++++++++++++++++++
+ src/kb_init/manifest.py | 61 ++++++++++++++++++++++++++++++++++++++++
+ tests/test_emit.py      | 75 +++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/test_manifest.py  | 53 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 256 insertions(+)
+
+## Diff
+diff --git a/src/kb_init/emit.py b/src/kb_init/emit.py
+new file mode 100644
+index 0000000..cabc030
+--- /dev/null
++++ b/src/kb_init/emit.py
+@@ -0,0 +1,67 @@
++"""唯一写产物的模块。
++
++路径在此冻结：out_relpath 一旦设定，后续所有证据引用都指向它。
++默认输出标准相对路径链接——[[wikilink]] 是 Obsidian/Roam 方言，
++默认使用它等于隐性绑定 Obsidian，在 VS Code 里全是死链。
++"""
++from __future__ import annotations
++
++import re
++from pathlib import Path
++
++from kb_init.model import Document
++
++_UNSAFE = re.compile(r"[^\w一-鿿\- ]+")
++_WIKILINK = re.compile(r"\[\[([^\]\|#]+?)(?:\|([^\]]+?))?\]\]")
++
++
++def _slugify(title: str, fallback: str) -> str:
++    cleaned = _UNSAFE.sub("", title).strip().replace(" ", "-")
++    return cleaned[:60] if cleaned else fallback
++
++
++def _convert_links(body: str) -> str:
++    def repl(match: re.Match) -> str:
++        target = match.group(1).strip()
++        label = (match.group(2) or target).strip()
++        return f"[{label}]({target}.md)"
++    return _WIKILINK.sub(repl, body)
++
++
++def emit(
++    docs: list[Document], out_dir: Path, wikilinks: bool = False
++) -> list[Document]:
++    out_dir = Path(out_dir)
++    knowledge = out_dir / "knowledge"
++    if knowledge.exists() and any(knowledge.iterdir()):
++        raise FileExistsError(
++            f"输出目录已存在内容，拒绝覆盖：{knowledge}。请换一个 --out 目录。"
++        )
++    knowledge.mkdir(parents=True, exist_ok=True)
++
++    used: set[str] = set()
++    for doc in docs:
++        if doc.status != "kept":
++            continue
++        slug = _slugify(doc.title, doc.doc_id)
++        name = f"{slug}.md"
++        if name in used:
++            name = f"{slug}-{doc.doc_id[:6]}.md"
++        used.add(name)
++
++        body = doc.body if wikilinks else _convert_links(doc.body)
++        header = [
++            "---",
++            f"doc_id: {doc.doc_id}",
++            f"source: {doc.source_relpath}",
++            f"created: {doc.created or 'unknown'}",
++            f"date_source: {doc.date_source}",
++            "---",
++            "",
++        ]
++        target = knowledge / name
++        tmp = target.with_suffix(".md.tmp")
++        tmp.write_text("\n".join(header) + body.lstrip("\n"), encoding="utf-8")
++        tmp.replace(target)          # 原子落盘
++        doc.out_relpath = f"knowledge/{name}"
++    return docs
+diff --git a/src/kb_init/manifest.py b/src/kb_init/manifest.py
+new file mode 100644
+index 0000000..193de7b
+--- /dev/null
++++ b/src/kb_init/manifest.py
+@@ -0,0 +1,61 @@
++"""可复现性台账。
++
++记录 run_id / corpus_hash / schema_version 与每篇文档的完整状态，
++让后续阶段能判断"这份 checklist 属不属于这次 run"，避免跨 run 编译。
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++from pathlib import Path
++
++from kb_init import __version__
++from kb_init.clean import summarize
++from kb_init.model import Document
++
++SCHEMA_VERSION = 1
++MANIFEST_NAME = "manifest.json"
++
++
++def compute_corpus_hash(docs: list[Document]) -> str:
++    parts = sorted(f"{d.doc_id}:{d.content_hash}" for d in docs)
++    joined = "\n".join(parts).encode("utf-8")
++    return hashlib.sha256(joined).hexdigest()[:16]
++
++
++def write_manifest(
++    docs: list[Document], out_dir: Path, run_id: str, source: str
++) -> Path:
++    out_dir = Path(out_dir)
++    out_dir.mkdir(parents=True, exist_ok=True)
++    payload = {
++        "schema_version": SCHEMA_VERSION,
++        "tool_version": __version__,
++        "run_id": run_id,
++        "source": source,
++        "corpus_hash": compute_corpus_hash(docs),
++        "counts": summarize(docs),
++        "documents": [
++            {
++                "doc_id": d.doc_id,
++                "source_relpath": d.source_relpath,
++                "content_hash": d.content_hash,
++                "title": d.title,
++                "created": d.created,
++                "date_source": d.date_source,
++                "status": d.status,
++                "drop_reason": d.drop_reason,
++                "out_relpath": d.out_relpath,
++            }
++            for d in docs
++        ],
++    }
++    target = out_dir / MANIFEST_NAME
++    tmp = target.with_suffix(".json.tmp")
++    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
++    tmp.replace(target)
++    return target
++
++
++def read_manifest(out_dir: Path) -> dict:
++    return json.loads((Path(out_dir) / MANIFEST_NAME).read_text(encoding="utf-8"))
+diff --git a/tests/test_emit.py b/tests/test_emit.py
+new file mode 100644
+index 0000000..dd81185
+--- /dev/null
++++ b/tests/test_emit.py
+@@ -0,0 +1,75 @@
++# tests/test_emit.py
++import pytest
++
++from kb_init.emit import emit
++from kb_init.model import Document
++
++
++def _doc(doc_id: str, title: str, status: str = "kept") -> Document:
++    return Document(
++        doc_id=doc_id.ljust(16, "0"),
++        source_relpath=f"deep/nested/{doc_id}.md",
++        content_hash="c" * 16,
++        title=title,
++        body="正文" * 200,
++        frontmatter={},
++        created="2024-01-01",
++        date_source="frontmatter",
++        status=status,
++    )
++
++
++def test_only_kept_docs_are_written(tmp_path):
++    docs = emit([_doc("a", "保留"), _doc("b", "丢弃", status="dropped")], tmp_path)
++    written = list((tmp_path / "knowledge").glob("*.md"))
++    assert len(written) == 1
++    assert docs[0].out_relpath is not None
++    assert docs[1].out_relpath is None
++
++
++def test_out_relpath_is_frozen_and_file_exists(tmp_path):
++    docs = emit([_doc("a", "标题")], tmp_path)
++    target = tmp_path / docs[0].out_relpath
++    assert target.exists()
++    assert docs[0].out_relpath.startswith("knowledge/")
++
++
++def test_paths_are_flattened_not_nested(tmp_path):
++    """Notion 导出深达 11-15 层，必须拍平。"""
++    docs = emit([_doc("a", "标题")], tmp_path)
++    assert docs[0].out_relpath.count("/") == 1
++
++
++def test_title_collision_gets_unique_path(tmp_path):
++    docs = emit([_doc("a", "同名"), _doc("b", "同名")], tmp_path)
++    assert docs[0].out_relpath != docs[1].out_relpath
++
++
++def test_refuses_to_overwrite_existing_output(tmp_path):
++    (tmp_path / "knowledge").mkdir(parents=True)
++    (tmp_path / "knowledge" / "x.md").write_text("已有内容")
++    with pytest.raises(FileExistsError):
++        emit([_doc("a", "标题")], tmp_path)
++
++
++def test_default_uses_standard_markdown_links(tmp_path):
++    doc = _doc("a", "标题")
++    doc.body = "见 [[另一篇]] 的说明"
++    emit([doc], tmp_path)
++    written = (tmp_path / doc.out_relpath).read_text(encoding="utf-8")
++    assert "[[另一篇]]" not in written
++    assert "[另一篇](另一篇.md)" in written
++
++
++def test_wikilinks_flag_preserves_dialect(tmp_path):
++    doc = _doc("a", "标题")
++    doc.body = "见 [[另一篇]] 的说明"
++    emit([doc], tmp_path, wikilinks=True)
++    written = (tmp_path / doc.out_relpath).read_text(encoding="utf-8")
++    assert "[[另一篇]]" in written
++
++
++def test_frontmatter_carries_doc_id(tmp_path):
++    docs = emit([_doc("a", "标题")], tmp_path)
++    written = (tmp_path / docs[0].out_relpath).read_text(encoding="utf-8")
++    assert docs[0].doc_id in written
+diff --git a/tests/test_manifest.py b/tests/test_manifest.py
+new file mode 100644
+index 0000000..4543656
+--- /dev/null
++++ b/tests/test_manifest.py
+@@ -0,0 +1,53 @@
++# tests/test_manifest.py
++from kb_init.manifest import (
++    SCHEMA_VERSION, compute_corpus_hash, read_manifest, write_manifest,
++)
++from kb_init.model import Document
++
++
++def _doc(doc_id: str, status: str = "kept") -> Document:
++    return Document(
++        doc_id=doc_id.ljust(16, "0"),
++        source_relpath=f"{doc_id}.md",
++        content_hash=doc_id.ljust(16, "f"),
++        title="t",
++        body="x" * 300,
++        frontmatter={},
++        status=status,
++        out_relpath=f"knowledge/{doc_id}.md" if status == "kept" else None,
++    )
++
++
++def test_corpus_hash_is_order_independent():
++    a, b = _doc("a"), _doc("b")
++    assert compute_corpus_hash([a, b]) == compute_corpus_hash([b, a])
++
++
++def test_corpus_hash_changes_with_content():
++    a = _doc("a")
++    modified = _doc("a")
++    modified.content_hash = "9" * 16
++    assert compute_corpus_hash([a]) != compute_corpus_hash([modified])
++
++
++def test_manifest_roundtrip(tmp_path):
++    docs = [_doc("a"), _doc("b", status="dropped")]
++    docs[1].drop_reason = "stub"
++    write_manifest(docs, tmp_path, run_id="run-1", source="/x/export")
++    data = read_manifest(tmp_path)
++    assert data["schema_version"] == SCHEMA_VERSION
++    assert data["run_id"] == "run-1"
++    assert data["source"] == "/x/export"
++    assert data["counts"]["total"] == 2
++    assert data["counts"]["kept"] == 1
++    assert len(data["documents"]) == 2
++
++
++def test_dropped_documents_are_recorded_with_reason(tmp_path):
++    dropped = _doc("b", status="dropped")
++    dropped.drop_reason = "stub"
++    write_manifest([dropped], tmp_path, run_id="r", source="s")
++    entry = read_manifest(tmp_path)["documents"][0]
++    assert entry["status"] == "dropped"
++    assert entry["drop_reason"] == "stub"
++    assert entry["out_relpath"] is None

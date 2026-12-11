@@ -1,0 +1,150 @@
+# Review package: 9a1cb97..HEAD
+
+## Commits
+c25b379 fix: 非法历法日期拒绝 + 守卫测试覆盖五条 mtime 访问路径
+
+## Files changed
+ src/kb_init/dates.py |  4 ++--
+ tests/test_dates.py  | 60 +++++++++++++++++++++++++++++++++++++++++++---------
+ 2 files changed, 52 insertions(+), 12 deletions(-)
+
+## Diff
+diff --git a/src/kb_init/dates.py b/src/kb_init/dates.py
+index cadb16a..4d899e2 100644
+--- a/src/kb_init/dates.py
++++ b/src/kb_init/dates.py
+@@ -1,34 +1,34 @@
+ """新鲜度降级链。
+ 
+ ⚠️ 绝不使用 st_mtime。实测：已维护 vault 的"陈旧率 >180 天"算出 0%，
+ 因为 Obsidian sync / git / 批量操作都会刷新 mtime。所有人第一反应会用的
+ 新鲜度代理是坏的——宁可返回 unknown 也不猜。
+ """
+ from __future__ import annotations
+ 
++import datetime
+ import re
+ import subprocess
+ from pathlib import Path
+ 
+ from kb_init.model import Document
+ 
+ _DATE_PATTERN = re.compile(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})")
+ 
+ 
+ def _normalize(y: str, m: str, d: str) -> str | None:
+     try:
+         year, month, day = int(y), int(m), int(d)
++        datetime.date(year, month, day)  # 验证历法合法性，拒绝 2024-02-30 等无效日期
+     except ValueError:
+         return None
+-    if not (1900 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31):
+-        return None
+     return f"{year:04d}-{month:02d}-{day:02d}"
+ 
+ 
+ def _from_text(text: str) -> str | None:
+     match = _DATE_PATTERN.search(text)
+     if not match:
+         return None
+     return _normalize(*match.groups())
+ 
+ 
+diff --git a/tests/test_dates.py b/tests/test_dates.py
+index 4a456f1..216d99d 100644
+--- a/tests/test_dates.py
++++ b/tests/test_dates.py
+@@ -63,43 +63,83 @@ def test_level4_git_first_commit(tmp_path):
+     assert resolve_date(doc, f) == ("2020-02-02", "git")
+ 
+ 
+ def test_level5_unknown_when_nothing_available(tmp_path):
+     f = tmp_path / "a.md"
+     f.write_text("x")
+     doc = _doc(body="完全没有日期")
+     assert resolve_date(doc, f) == (None, "unknown")
+ 
+ 
++def test_invalid_date_feb30_returns_unknown(tmp_path):
++    """2024-02-30 是历法上不存在的日期，必须返回 unknown 而非假 ISO 字符串。"""
++    f = tmp_path / "a.md"
++    f.write_text("x")
++    doc = _doc(body="写于 2024-02-30 的内容")
++    assert resolve_date(doc, f) == (None, "unknown")
++
++
++def test_invalid_date_apr31_returns_unknown(tmp_path):
++    """2023-04-31 是历法上不存在的日期（小月），必须返回 unknown。"""
++    f = tmp_path / "a.md"
++    f.write_text("x")
++    doc = _doc(body="写于 2023-04-31 的内容")
++    assert resolve_date(doc, f) == (None, "unknown")
++
++
+ def test_never_reads_mtime(tmp_path, monkeypatch):
+-    """守卫测试：任何分支都不得读取 mtime。
++    """守卫测试：任何分支都不得读取 mtime / ctime。
+ 
+-    把 st_mtime 变成会爆炸的属性——只要实现里有任何一处回退到 mtime，
+-    这个测试就会红。仅断言"返回 unknown"是不够的：那种写法在实现
+-    偷偷用了 mtime 时依然会通过。
++    覆盖五条访问路径：Path.stat / Path.lstat / os.stat / os.path.getmtime /
++    os.path.getctime。只要实现里任一路径回退到 mtime，这个测试就会红。
+     """
+     import os
+ 
+     f = tmp_path / "a.md"
+     f.write_text("x")
+ 
+-    real_stat = os.stat_result
+-
+     class ExplodingStat:
+         def __init__(self, wrapped):
+             self._wrapped = wrapped
+ 
+         def __getattr__(self, name):
+             if name in ("st_mtime", "st_mtime_ns", "st_ctime", "st_ctime_ns"):
+                 raise AssertionError(f"实现读取了不可信的 {name}")
+             return getattr(self._wrapped, name)
+ 
+-    original = Path.stat
++    # Path.stat
++    original_path_stat = Path.stat
++
++    def guarded_path_stat(self, *args, **kwargs):
++        return ExplodingStat(original_path_stat(self, *args, **kwargs))
++
++    monkeypatch.setattr(Path, "stat", guarded_path_stat)
++
++    # Path.lstat
++    original_path_lstat = Path.lstat
++
++    def guarded_path_lstat(self, *args, **kwargs):
++        return ExplodingStat(original_path_lstat(self, *args, **kwargs))
++
++    monkeypatch.setattr(Path, "lstat", guarded_path_lstat)
++
++    # os.stat
++    original_os_stat = os.stat
++
++    def guarded_os_stat(*args, **kwargs):
++        return ExplodingStat(original_os_stat(*args, **kwargs))
++
++    monkeypatch.setattr(os, "stat", guarded_os_stat)
++
++    # os.path.getmtime / os.path.getctime — 直接炸
++    def exploding_getmtime(p):
++        raise AssertionError("实现读取了不可信的 st_mtime via os.path.getmtime")
+ 
+-    def guarded(self, *args, **kwargs):
+-        return ExplodingStat(original(self, *args, **kwargs))
++    def exploding_getctime(p):
++        raise AssertionError("实现读取了不可信的 st_ctime via os.path.getctime")
+ 
+-    monkeypatch.setattr(Path, "stat", guarded)
++    monkeypatch.setattr(os.path, "getmtime", exploding_getmtime)
++    monkeypatch.setattr(os.path, "getctime", exploding_getctime)
+ 
+     doc = _doc(body="没有日期")
+     result, source = resolve_date(doc, f)
+     assert result is None and source == "unknown"
